@@ -1,0 +1,18 @@
+{
+  "name": "papaorders-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone PapaOrders backend API with central SQLite persistence, Admin/Salesman RBAC, and Resend Email OTP verification.",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "seed:admin": "node seed-admin.mjs",
+    "verify": "node verify-setup.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.16.0"
+  }
+}

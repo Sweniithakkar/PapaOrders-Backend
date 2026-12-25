@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: papaorders-backend
+    runtime: docker
+    healthCheckPath: /health
+    autoDeploy: true
+    disk:
+      name: papaorders-sqlite-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "8787"
+      - key: DATA_DIR
+        value: /app/data
+      - key: SQLITE_DB_PATH
+        value: /app/data/papaorders-central.db
+      - key: CORS_ORIGIN
+        value: "*"
+      - key: API_TOKEN_SECRET
+        generateValue: true
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false

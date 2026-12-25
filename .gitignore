@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Environment & secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Central SQLite database files & backups (NEVER commit user data or password hashes)
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.dump
+
+# Logs & OS files
+npm-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db
