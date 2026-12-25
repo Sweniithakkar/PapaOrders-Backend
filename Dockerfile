@@ -11,6 +11,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 COPY auth-crypto.mjs email-service.mjs load-env.mjs pg-store.mjs schema.sql seed-admin.mjs server.mjs sqlite-schema.sql sqlite-store.mjs verify-google-id-token.mjs verify-setup.mjs ./
+COPY certs/prod-ca-2021.crt ./certs/prod-ca-2021.crt
 
 RUN mkdir -p /app/data && chown -R node:node /app
 USER node

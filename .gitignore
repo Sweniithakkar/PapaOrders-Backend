@@ -8,6 +8,7 @@ node_modules/
 *.pem
 *.key
 *.crt
+!certs/prod-ca-2021.crt
 
 # Central SQLite database files & backups (NEVER commit user data or password hashes)
 data/

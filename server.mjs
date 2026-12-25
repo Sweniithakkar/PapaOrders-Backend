@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { X509Certificate, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
     generateNumericOtp,
@@ -1053,19 +1053,55 @@ function isLoopbackHost(hostname) {
   return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1' || clean === '[::1]';
 }
 
-function validatePemCertificate(pem, sourceLabel) {
-  const normalized = String(pem ?? '').replaceAll('\\n', '\n').trim();
+function stripOuterQuotesAndBom(value) {
+  let clean = String(value ?? '').replace(/^\uFEFF/, '').trim();
   if (
-    !normalized.includes('-----BEGIN CERTIFICATE-----') ||
-    !normalized.includes('-----END CERTIFICATE-----')
+    clean.length >= 2 &&
+    ((clean.startsWith('"') && clean.endsWith('"')) ||
+      (clean.startsWith("'") && clean.endsWith("'")))
   ) {
-    throw new Error(`Invalid PostgreSQL CA certificate from ${sourceLabel}: expected valid PEM content.`);
+    clean = clean.slice(1, -1).trim();
   }
-  return normalized;
+  return clean;
 }
 
-export function loadPostgresCaCertificate(env = process.env) {
-  const rawPem = String(env.SUPABASE_CA_CERT_PEM ?? '').trim();
+function validatePemCertificate(pem, sourceLabel) {
+  const normalized = stripOuterQuotesAndBom(pem)
+    .replaceAll('\\r\\n', '\n')
+    .replaceAll('\\n', '\n')
+    .replaceAll('\\r', '\n')
+    .replaceAll('\r\n', '\n')
+    .replaceAll('\r', '\n')
+    .trim();
+
+  const blocks = normalized.match(
+    /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g
+  );
+  if (!blocks || blocks.length === 0) {
+    throw new Error(
+      `Invalid PostgreSQL CA certificate from ${sourceLabel}: expected valid PEM content (hasBegin=${normalized.includes('-----BEGIN CERTIFICATE-----')}, hasEnd=${normalized.includes('-----END CERTIFICATE-----')}, length=${normalized.length}).`
+    );
+  }
+
+  for (const block of blocks) {
+    try {
+      // Validate cryptographic PEM structure without ever printing certificate contents.
+      new X509Certificate(block);
+    } catch {
+      throw new Error(
+        `Invalid PostgreSQL CA certificate from ${sourceLabel}: PEM failed X.509 parsing.`
+      );
+    }
+  }
+
+  return blocks.join('\n');
+}
+
+const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
+export const BUNDLED_SUPABASE_CA_CERT_PATH = resolve(SERVER_DIR, 'certs', 'prod-ca-2021.crt');
+
+export function loadPostgresCaCertificate(env = process.env, { includeBundledFallback = true } = {}) {
+  const rawPem = stripOuterQuotesAndBom(env.SUPABASE_CA_CERT_PEM ?? '');
   if (rawPem) {
     return {
       ca: validatePemCertificate(rawPem, 'SUPABASE_CA_CERT_PEM'),
@@ -1073,8 +1109,16 @@ export function loadPostgresCaCertificate(env = process.env) {
     };
   }
 
-  const rawBase64 = String(env.SUPABASE_CA_CERT_BASE64 ?? '').trim();
+  const rawBase64 = stripOuterQuotesAndBom(env.SUPABASE_CA_CERT_BASE64 ?? '')
+    .replaceAll('\\r', '')
+    .replaceAll('\\n', '')
+    .replace(/\s+/g, '');
   if (rawBase64) {
+    if (!/^[A-Za-z0-9+/=]+$/.test(rawBase64)) {
+      throw new Error(
+        `Invalid PostgreSQL CA certificate from SUPABASE_CA_CERT_BASE64: value contains non-Base64 characters (length=${rawBase64.length}).`
+      );
+    }
     const decoded = Buffer.from(rawBase64, 'base64').toString('utf8');
     return {
       ca: validatePemCertificate(decoded, 'SUPABASE_CA_CERT_BASE64'),
@@ -1082,18 +1126,26 @@ export function loadPostgresCaCertificate(env = process.env) {
     };
   }
 
-  const certPath = String(env.SUPABASE_CA_CERT_PATH ?? env.PGSSLROOTCERT ?? '').trim();
-  const pathEnvName = String(env.SUPABASE_CA_CERT_PATH ?? '').trim()
+  const explicitCertPath = stripOuterQuotesAndBom(env.SUPABASE_CA_CERT_PATH ?? env.PGSSLROOTCERT ?? '');
+  const pathEnvName = stripOuterQuotesAndBom(env.SUPABASE_CA_CERT_PATH ?? '')
     ? 'SUPABASE_CA_CERT_PATH'
     : 'PGSSLROOTCERT';
-  if (certPath) {
-    if (!existsSync(certPath)) {
+  if (explicitCertPath) {
+    if (!existsSync(explicitCertPath)) {
       throw new Error(`PostgreSQL CA certificate file specified by ${pathEnvName} was not found.`);
     }
-    const content = readFileSync(certPath, 'utf8');
+    const content = readFileSync(explicitCertPath, 'utf8');
     return {
       ca: validatePemCertificate(content, pathEnvName),
       source: pathEnvName,
+    };
+  }
+
+  if (includeBundledFallback && existsSync(BUNDLED_SUPABASE_CA_CERT_PATH)) {
+    const content = readFileSync(BUNDLED_SUPABASE_CA_CERT_PATH, 'utf8');
+    return {
+      ca: validatePemCertificate(content, 'BUNDLED_SUPABASE_CA_CERT'),
+      source: 'BUNDLED_SUPABASE_CA_CERT',
     };
   }
 
@@ -1127,7 +1179,10 @@ export function buildPostgresPoolConfig(databaseUrl, env = process.env) {
   const connectionTimeoutMillis =
     Number.isFinite(connectTimeoutMs) && connectTimeoutMs >= 1000 ? connectTimeoutMs : 10_000;
 
-  const loadedCa = loadPostgresCaCertificate(env);
+  const allowLoopbackPlaintext = rawSslMode === 'disable' && isLoopbackHost(parsedUrl.hostname);
+  const loadedCa = loadPostgresCaCertificate(env, {
+    includeBundledFallback: !allowLoopbackPlaintext,
+  });
   if (loadedCa) {
     return {
       connectionString: parsedUrl.toString(),
@@ -1142,7 +1197,7 @@ export function buildPostgresPoolConfig(databaseUrl, env = process.env) {
   }
 
   // Only allow plaintext on loopback when sslmode=disable is explicitly requested.
-  if (rawSslMode === 'disable' && isLoopbackHost(parsedUrl.hostname)) {
+  if (allowLoopbackPlaintext) {
     return {
       connectionString: parsedUrl.toString(),
       connectionTimeoutMillis,
@@ -1247,7 +1302,7 @@ async function startFromCli() {
       await pool.end().catch(() => undefined);
       if (String(error?.code ?? '') === 'SELF_SIGNED_CERT_IN_CHAIN') {
         throw new Error(
-          'PostgreSQL TLS verification failed (SELF_SIGNED_CERT_IN_CHAIN). Configure SUPABASE_CA_CERT_PATH, PGSSLROOTCERT, SUPABASE_CA_CERT_PEM, or SUPABASE_CA_CERT_BASE64 with the official Supabase Root CA certificate.'
+          `PostgreSQL TLS verification failed (SELF_SIGNED_CERT_IN_CHAIN, caSource=${_caSource ?? 'NONE'}). Configure SUPABASE_CA_CERT_PATH, PGSSLROOTCERT, SUPABASE_CA_CERT_PEM, or SUPABASE_CA_CERT_BASE64 with the official Supabase Root CA certificate.`
         );
       }
       throw error;
