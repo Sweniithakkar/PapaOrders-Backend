@@ -132,3 +132,16 @@ CREATE TABLE IF NOT EXISTS registration_otps (
 
 CREATE INDEX IF NOT EXISTS idx_registration_otps_email
   ON registration_otps (LOWER(email), created_at DESC);
+
+-- Security: Enable Row Level Security (default-deny) on all 9 PapaOrders tables.
+-- No anon/authenticated policies are created so tables are accessible only through
+-- the backend PostgreSQL connection (never directly exposed via Supabase PostgREST).
+ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.areas ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.shops ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.order_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_visits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.password_reset_otps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.registration_otps ENABLE ROW LEVEL SECURITY;

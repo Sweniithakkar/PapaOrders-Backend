@@ -32,6 +32,23 @@ function sanitizeUser(row) {
   };
 }
 
+function parseIsoMs(value) {
+  if (!value) return null;
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function resolveUserIdByEmailSync(db, email, fallbackId = null) {
+  const clean = String(email ?? '').trim().toLowerCase();
+  if (clean) {
+    const row = db.prepare(
+      'SELECT id FROM users WHERE email IS NOT NULL AND email = ? COLLATE NOCASE LIMIT 1'
+    ).get(clean);
+    if (row) return Number(row.id);
+  }
+  return fallbackId !== null && fallbackId !== undefined ? Number(fallbackId) : null;
+}
+
 function mapOrderRow(row) {
   return {
     id: Number(row.id),
@@ -49,8 +66,10 @@ function mapOrderRow(row) {
     remarks: row.remarks ?? null,
     created_by_user_id: toNumberOrNull(row.created_by_user_id),
     created_by_name: row.created_by_name ?? null,
+    created_by_email: row.created_by_email ?? null,
     updated_by_user_id: toNumberOrNull(row.updated_by_user_id),
     updated_by_name: row.updated_by_name ?? null,
+    updated_by_email: row.updated_by_email ?? null,
     updated_at: row.updated_at ?? null,
   };
 }
@@ -108,8 +127,10 @@ function getOrderSync(db, id) {
       COALESCE(SUM(oi.free_quantity), 0) AS total_free_quantity,
       o.total_amount, o.remarks, o.created_by_user_id,
       COALESCE(cu.full_name, cu.username) AS created_by_name,
+      cu.email AS created_by_email,
       o.updated_by_user_id,
       COALESCE(uu.full_name, uu.username) AS updated_by_name,
+      uu.email AS updated_by_email,
       o.updated_at
      FROM orders o
      JOIN shops s ON s.id = o.shop_id
@@ -142,7 +163,7 @@ function getOrderSync(db, id) {
 
 function getShopSync(db, id) {
   const r = db.prepare(
-    `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address
+    `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address, s.updated_at
      FROM shops s JOIN areas a ON a.id = s.area_id WHERE s.id = ? LIMIT 1`
   ).get(Number(id));
   return r ? { ...r, id: Number(r.id), area_id: Number(r.area_id) } : null;
@@ -538,8 +559,8 @@ export function createSqliteStore(db) {
     },
 
     async listAreas() {
-      return db.prepare('SELECT id, name FROM areas ORDER BY name COLLATE NOCASE').all()
-        .map((r) => ({ id: Number(r.id), name: r.name }));
+      return db.prepare('SELECT id, name, updated_at FROM areas ORDER BY name COLLATE NOCASE').all()
+        .map((r) => ({ id: Number(r.id), name: r.name, updated_at: r.updated_at ?? null }));
     },
 
     async saveArea(name, id) {
@@ -550,10 +571,10 @@ export function createSqliteStore(db) {
         if (id) {
           const res = db.prepare('UPDATE areas SET name = ?, updated_at = ? WHERE id = ?').run(cleanName, now, Number(id));
           if (Number(res.changes) !== 1) throw httpError(404, 'Area not found.');
-          return { id: Number(id), name: cleanName };
+          return { id: Number(id), name: cleanName, updated_at: now };
         }
         const res = db.prepare('INSERT INTO areas (name, created_at, updated_at) VALUES (?, ?, ?)').run(cleanName, now, now);
-        return { id: Number(res.lastInsertRowid), name: cleanName };
+        return { id: Number(res.lastInsertRowid), name: cleanName, updated_at: now };
       } catch (error) {
         if (String(error?.message ?? '').includes('UNIQUE constraint')) {
           throw httpError(409, 'An area with that name already exists.');
@@ -562,16 +583,69 @@ export function createSqliteStore(db) {
       }
     },
 
+    async listDailyVisits() {
+      return db.prepare(
+        `SELECT dv.visit_date, dv.area_id, a.name AS area_name, dv.updated_at
+         FROM daily_visits dv
+         JOIN areas a ON a.id = dv.area_id
+         ORDER BY dv.visit_date DESC`
+      ).all().map((r) => ({
+        visit_date: String(r.visit_date).slice(0, 10),
+        area_id: Number(r.area_id),
+        area_name: r.area_name,
+        updated_at: r.updated_at ?? null,
+      }));
+    },
+
+    async saveDailyVisit({ visitDate, areaId, areaName, updatedAt = null }) {
+      const cleanDate = String(visitDate ?? '').trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+        throw httpError(400, 'Enter a valid visit date (YYYY-MM-DD).');
+      }
+      let resolvedAreaId = areaId ? Number(areaId) : null;
+      if (!resolvedAreaId && areaName) {
+        const area = db.prepare('SELECT id FROM areas WHERE name = ? COLLATE NOCASE LIMIT 1').get(String(areaName).trim());
+        if (area) resolvedAreaId = Number(area.id);
+      }
+      if (!resolvedAreaId || !Number.isInteger(resolvedAreaId) || resolvedAreaId < 1) {
+        throw httpError(400, 'Select a valid area.');
+      }
+      const areaRow = db.prepare('SELECT id, name FROM areas WHERE id = ? LIMIT 1').get(resolvedAreaId);
+      if (!areaRow) throw httpError(404, 'Area not found.');
+      const now = new Date().toISOString();
+      const incomingMs = parseIsoMs(updatedAt);
+      const existing = db.prepare('SELECT updated_at FROM daily_visits WHERE visit_date = ?').get(cleanDate);
+      const existingMs = existing ? parseIsoMs(existing.updated_at) : null;
+      const effectiveUpdatedAt = incomingMs !== null ? new Date(incomingMs).toISOString() : now;
+      if (!existing || existingMs === null || incomingMs === null || incomingMs >= existingMs) {
+        db.prepare(
+          `INSERT INTO daily_visits (visit_date, area_id, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(visit_date) DO UPDATE SET area_id = excluded.area_id, updated_at = excluded.updated_at`
+        ).run(cleanDate, resolvedAreaId, effectiveUpdatedAt);
+      }
+      const saved = db.prepare(
+        `SELECT dv.visit_date, dv.area_id, a.name AS area_name, dv.updated_at
+         FROM daily_visits dv JOIN areas a ON a.id = dv.area_id WHERE dv.visit_date = ?`
+      ).get(cleanDate);
+      return {
+        visit_date: String(saved.visit_date).slice(0, 10),
+        area_id: Number(saved.area_id),
+        area_name: saved.area_name,
+        updated_at: saved.updated_at ?? null,
+      };
+    },
+
     async listShops({ search = '', areaId = null } = {}) {
       const q = `%${String(search).trim()}%`;
       return db.prepare(
-        `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address
+        `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address, s.updated_at
          FROM shops s JOIN areas a ON a.id = s.area_id
          WHERE (? IS NULL OR s.area_id = ?)
            AND (s.name LIKE ? OR COALESCE(s.owner_name, '') LIKE ? OR COALESCE(s.mobile, '') LIKE ?)
          ORDER BY s.name COLLATE NOCASE`
       ).all(areaId, areaId, q, q, q)
-        .map((r) => ({ ...r, id: Number(r.id), area_id: Number(r.area_id) }));
+        .map((r) => ({ ...r, id: Number(r.id), area_id: Number(r.area_id), updated_at: r.updated_at ?? null }));
     },
 
     async getShop(id) {
@@ -609,7 +683,7 @@ export function createSqliteStore(db) {
 
     async listProducts({ includeArchived = false } = {}) {
       return db.prepare(
-        `SELECT id, name, code, unit, price, is_active
+        `SELECT id, name, code, unit, price, is_active, updated_at
          FROM products
          WHERE (? = 1 OR is_active = 1)
          ORDER BY is_active DESC, name COLLATE NOCASE`
@@ -621,6 +695,7 @@ export function createSqliteStore(db) {
           unit: r.unit,
           price: toNumberOrNull(r.price),
           is_active: Number(r.is_active) ? 1 : 0,
+          updated_at: r.updated_at ?? null,
         }));
     },
 
@@ -632,20 +707,21 @@ export function createSqliteStore(db) {
       if (!name) throw httpError(400, 'Enter a product name.');
       if (price !== null && (!Number.isFinite(price) || price < 0)) throw httpError(400, 'Enter a valid price.');
       const now = new Date().toISOString();
+      const isActive = input.is_active === undefined ? 1 : (input.is_active ? 1 : 0);
       try {
         if (id) {
           const res = db.prepare(
-            `UPDATE products SET name = ?, code = ?, unit = ?, price = ?, is_active = 1, updated_at = ?
+            `UPDATE products SET name = ?, code = ?, unit = ?, price = ?, is_active = ?, updated_at = ?
              WHERE id = ?`
-          ).run(name, code, unit, price, now, Number(id));
+          ).run(name, code, unit, price, isActive, now, Number(id));
           if (Number(res.changes) !== 1) throw httpError(404, 'Product not found.');
-          return { id: Number(id), name, code, unit, price, is_active: 1 };
+          return { id: Number(id), name, code, unit, price, is_active: isActive, updated_at: now };
         }
         const res = db.prepare(
           `INSERT INTO products (name, code, unit, price, is_active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 1, ?, ?)`
-        ).run(name, code, unit, price, now, now);
-        return { id: Number(res.lastInsertRowid), name, code, unit, price, is_active: 1 };
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(name, code, unit, price, isActive, now, now);
+        return { id: Number(res.lastInsertRowid), name, code, unit, price, is_active: isActive, updated_at: now };
       } catch (error) {
         if (String(error?.message ?? '').includes('UNIQUE constraint')) {
           throw httpError(409, 'A product with that code already exists.');
@@ -662,29 +738,45 @@ export function createSqliteStore(db) {
       if (Number(res.changes) !== 1) throw httpError(404, 'Product not found.');
     },
 
-    async createOrder({ shopId, date, items, remarks, createdByUserId }) {
+    async createOrder({ shopId, date, items, remarks, createdByUserId, orderNumber = null, createdAt = null }) {
+      const cleanDate = String(date ?? '').trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+        throw httpError(400, 'Enter a valid order date (YYYY-MM-DD).');
+      }
       if (!Array.isArray(items) || !items.length) {
         throw httpError(400, 'Add at least one product with a quantity.');
       }
+      const cleanOrderNumber = orderNumber ? String(orderNumber).trim() : null;
+      if (cleanOrderNumber && (cleanOrderNumber.length > 120 || !/^[A-Za-z0-9._-]+$/.test(cleanOrderNumber))) {
+        throw httpError(400, 'Invalid order number format.');
+      }
       return withImmediateTx(db, () => {
+        // Idempotent retry: if this client-generated order_number already exists, return it unchanged.
+        if (cleanOrderNumber) {
+          const existingOrder = db.prepare('SELECT id FROM orders WHERE order_number = ? LIMIT 1').get(cleanOrderNumber);
+          if (existingOrder) {
+            return getOrderSync(db, Number(existingOrder.id));
+          }
+        }
         const shop = db.prepare('SELECT id, area_id FROM shops WHERE id = ?').get(Number(shopId));
         if (!shop) throw httpError(404, 'The selected shop no longer exists.');
         const now = new Date().toISOString();
+        const effectiveCreatedAt = parseIsoMs(createdAt) !== null ? new Date(parseIsoMs(createdAt)).toISOString() : now;
         const suffix = Math.floor(Math.random() * 1_000_000).toString().padStart(6, '0');
-        const orderNumber = `PO-${String(date).replaceAll('-', '')}-${Date.now()}-${suffix}`;
+        const assignedOrderNumber = cleanOrderNumber || `PO-${cleanDate.replaceAll('-', '')}-${Date.now()}-${suffix}`;
         const orderRes = db.prepare(
           `INSERT INTO orders (
              order_number, created_at, order_date, area_id, shop_id, total_amount, remarks,
              created_by_user_id, updated_by_user_id, updated_at
            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`
-        ).run(orderNumber, now, String(date), shop.area_id, shop.id, String(remarks ?? '').trim() || null, Number(createdByUserId), Number(createdByUserId), now);
+        ).run(assignedOrderNumber, effectiveCreatedAt, cleanDate, shop.area_id, shop.id, String(remarks ?? '').trim() || null, Number(createdByUserId), Number(createdByUserId), now);
         const orderId = Number(orderRes.lastInsertRowid);
 
         db.prepare(
           `INSERT INTO daily_visits (visit_date, area_id, updated_at)
            VALUES (?, ?, ?)
            ON CONFLICT(visit_date) DO UPDATE SET area_id = excluded.area_id, updated_at = excluded.updated_at`
-        ).run(String(date), shop.area_id, now);
+        ).run(cleanDate, shop.area_id, now);
 
         let totalAmount = 0;
         for (const draft of items) {
@@ -713,13 +805,32 @@ export function createSqliteStore(db) {
       });
     },
 
-    async updateOrder(orderId, { items, remarks, updatedByUserId }) {
+    async getOrderByNumber(orderNumber) {
+      const clean = String(orderNumber ?? '').trim();
+      if (!clean) return null;
+      const row = db.prepare('SELECT id FROM orders WHERE order_number = ? LIMIT 1').get(clean);
+      return row ? getOrderSync(db, Number(row.id)) : null;
+    },
+
+    async updateOrder(orderId, { items, remarks, updatedByUserId, clientUpdatedAt = null }) {
       if (!Array.isArray(items) || !items.length) {
         throw httpError(400, 'Add at least one product with a quantity.');
       }
       return withImmediateTx(db, () => {
-        const existing = db.prepare('SELECT id FROM orders WHERE id = ?').get(Number(orderId));
+        const existing = db.prepare('SELECT id, updated_at FROM orders WHERE id = ?').get(Number(orderId));
         if (!existing) throw httpError(404, 'Order not found.');
+
+        const clientMs = parseIsoMs(clientUpdatedAt);
+        const existingMs = parseIsoMs(existing.updated_at);
+        if (clientMs !== null && existingMs !== null && existingMs > clientMs) {
+          const conflictError = httpError(
+            409,
+            'A newer version of this order exists on the server. Sync latest changes before editing.'
+          );
+          conflictError.conflict = true;
+          conflictError.order = getOrderSync(db, Number(orderId));
+          throw conflictError;
+        }
 
         const prevItems = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(Number(orderId));
         const prevByProduct = new Map(prevItems.map((row) => [Number(row.product_id), row]));
@@ -752,14 +863,26 @@ export function createSqliteStore(db) {
           ).run(Number(orderId), Number(draft.productId), productName, productCode, unit, qty, freeQty, unitPrice, lineTotal);
         }
 
+        const now = new Date().toISOString();
         db.prepare(
           'UPDATE orders SET total_amount = ?, remarks = ?, updated_by_user_id = ?, updated_at = ? WHERE id = ?'
-        ).run(totalAmount, String(remarks ?? '').trim() || null, Number(updatedByUserId), new Date().toISOString(), Number(orderId));
+        ).run(totalAmount, String(remarks ?? '').trim() || null, Number(updatedByUserId), now, Number(orderId));
         return getOrderSync(db, Number(orderId));
       });
     },
 
-    async listOrders({ date = null, shopId = null, limit = 100 } = {}) {
+    async countOrders({ date = null, shopId = null } = {}) {
+      const row = db.prepare(
+        `SELECT COUNT(*) AS total FROM orders o
+         WHERE (? IS NULL OR o.order_date = ?)
+           AND (? IS NULL OR o.shop_id = ?)`
+      ).get(date, date, shopId, shopId);
+      return Number(row?.total ?? 0);
+    },
+
+    async listOrders({ date = null, shopId = null, limit = 100, offset = 0 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+      const safeOffset = Math.max(Math.floor(Number(offset) || 0), 0);
       const rows = db.prepare(
         `SELECT o.id, o.order_number, o.created_at, o.order_date, o.area_id, a.name AS area_name,
           o.shop_id, s.name AS shop_name, COUNT(oi.id) AS item_count,
@@ -767,8 +890,10 @@ export function createSqliteStore(db) {
           COALESCE(SUM(oi.free_quantity), 0) AS total_free_quantity,
           o.total_amount, o.remarks, o.created_by_user_id,
           COALESCE(cu.full_name, cu.username) AS created_by_name,
+          cu.email AS created_by_email,
           o.updated_by_user_id,
           COALESCE(uu.full_name, uu.username) AS updated_by_name,
+          uu.email AS updated_by_email,
           o.updated_at
          FROM orders o
          JOIN shops s ON s.id = o.shop_id
@@ -779,9 +904,9 @@ export function createSqliteStore(db) {
          WHERE (? IS NULL OR o.order_date = ?)
            AND (? IS NULL OR o.shop_id = ?)
          GROUP BY o.id
-         ORDER BY o.created_at DESC
-         LIMIT ?`
-      ).all(date, date, shopId, shopId, Math.min(Math.max(Number(limit) || 100, 1), 500));
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT ? OFFSET ?`
+      ).all(date, date, shopId, shopId, safeLimit, safeOffset);
       return rows.map(mapOrderRow);
     },
 
@@ -855,16 +980,19 @@ export function createSqliteStore(db) {
     },
 
     async upsertSnapshot(snapshot, actorUserId) {
-      const counts = { areas: 0, products: 0, shops: 0, orders: 0 };
+      const counts = { areas: 0, products: 0, shops: 0, orders: 0, ordersUpdated: 0, daily_visits: 0 };
       const now = new Date().toISOString();
       withImmediateTx(db, () => {
         const areaIdByName = new Map();
+        for (const existingArea of db.prepare('SELECT id, name FROM areas').all()) {
+          areaIdByName.set(String(existingArea.name).trim().toLowerCase(), Number(existingArea.id));
+        }
         for (const area of snapshot.areas ?? []) {
           const name = String(area.name ?? '').trim();
           if (!name) continue;
           let row = db.prepare('SELECT id FROM areas WHERE name = ? COLLATE NOCASE').get(name);
           if (!row) {
-            const res = db.prepare('INSERT INTO areas (name, created_at, updated_at) VALUES (?, ?, ?)').run(name, now, now);
+            const res = db.prepare('INSERT INTO areas (name, created_at, updated_at) VALUES (?, ?, ?)').run(name, now, area.updated_at || now);
             row = { id: Number(res.lastInsertRowid) };
           }
           areaIdByName.set(name.toLowerCase(), Number(row.id));
@@ -872,45 +1000,85 @@ export function createSqliteStore(db) {
         }
 
         const productIdByCode = new Map();
+        for (const existingProd of db.prepare('SELECT id, code FROM products').all()) {
+          productIdByCode.set(String(existingProd.code).trim().toLowerCase(), Number(existingProd.id));
+        }
         for (const product of snapshot.products ?? []) {
           const code = String(product.code ?? '').trim();
           const name = String(product.name ?? '').trim();
           if (!code || !name) continue;
-          const existing = db.prepare('SELECT id FROM products WHERE code = ? COLLATE NOCASE').get(code);
+          const existing = db.prepare('SELECT id, updated_at FROM products WHERE code = ? COLLATE NOCASE').get(code);
+          const incomingMs = parseIsoMs(product.updated_at);
           if (existing) {
-            db.prepare(
-              'UPDATE products SET name = ?, unit = ?, price = ?, is_active = ?, updated_at = ? WHERE id = ?'
-            ).run(name, product.unit || 'piece', toNumberOrNull(product.price), product.is_active ? 1 : 0, now, Number(existing.id));
+            const existingMs = parseIsoMs(existing.updated_at);
+            const shouldUpdate = incomingMs === null || existingMs === null || incomingMs >= existingMs;
+            if (shouldUpdate) {
+              db.prepare(
+                'UPDATE products SET name = ?, unit = ?, price = ?, is_active = ?, updated_at = ? WHERE id = ?'
+              ).run(name, product.unit || 'piece', toNumberOrNull(product.price), product.is_active ? 1 : 0, incomingMs !== null ? new Date(incomingMs).toISOString() : now, Number(existing.id));
+            }
             productIdByCode.set(code.toLowerCase(), Number(existing.id));
           } else {
             const res = db.prepare(
               'INSERT INTO products (name, code, unit, price, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-            ).run(name, code, product.unit || 'piece', toNumberOrNull(product.price), product.is_active ? 1 : 0, now, now);
+            ).run(name, code, product.unit || 'piece', toNumberOrNull(product.price), product.is_active ? 1 : 0, now, incomingMs !== null ? new Date(incomingMs).toISOString() : now);
             productIdByCode.set(code.toLowerCase(), Number(res.lastInsertRowid));
           }
           counts.products += 1;
         }
 
         const shopIdByKey = new Map();
+        for (const existingShop of db.prepare(
+          'SELECT s.id, s.name, a.name AS area_name FROM shops s JOIN areas a ON a.id = s.area_id'
+        ).all()) {
+          shopIdByKey.set(
+            `${String(existingShop.name).trim().toLowerCase()}::${String(existingShop.area_name).trim().toLowerCase()}`,
+            Number(existingShop.id)
+          );
+        }
         for (const shop of snapshot.shops ?? []) {
           const name = String(shop.name ?? '').trim();
           const areaName = String(shop.area_name ?? '').trim().toLowerCase();
           const areaId = areaIdByName.get(areaName);
           if (!name || !areaId) continue;
-          const existing = db.prepare('SELECT id FROM shops WHERE name = ? COLLATE NOCASE AND area_id = ?').get(name, areaId);
+          const existing = db.prepare('SELECT id, updated_at FROM shops WHERE name = ? COLLATE NOCASE AND area_id = ?').get(name, areaId);
+          const incomingMs = parseIsoMs(shop.updated_at);
           if (existing) {
-            db.prepare(
-              `UPDATE shops SET owner_name = COALESCE(?, owner_name), mobile = COALESCE(?, mobile),
-               address = COALESCE(?, address), updated_at = ? WHERE id = ?`
-            ).run(shop.owner_name ?? null, shop.mobile ?? null, shop.address ?? null, now, Number(existing.id));
+            const existingMs = parseIsoMs(existing.updated_at);
+            const shouldUpdate = incomingMs === null || existingMs === null || incomingMs >= existingMs;
+            if (shouldUpdate) {
+              db.prepare(
+                `UPDATE shops SET owner_name = COALESCE(?, owner_name), mobile = COALESCE(?, mobile),
+                 address = COALESCE(?, address), updated_at = ? WHERE id = ?`
+              ).run(shop.owner_name ?? null, shop.mobile ?? null, shop.address ?? null, incomingMs !== null ? new Date(incomingMs).toISOString() : now, Number(existing.id));
+            }
             shopIdByKey.set(`${name.toLowerCase()}::${areaName}`, Number(existing.id));
           } else {
             const res = db.prepare(
               'INSERT INTO shops (name, owner_name, mobile, area_id, address, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-            ).run(name, shop.owner_name ?? null, shop.mobile ?? null, areaId, shop.address ?? null, Number(actorUserId), now, now);
+            ).run(name, shop.owner_name ?? null, shop.mobile ?? null, areaId, shop.address ?? null, Number(actorUserId), now, incomingMs !== null ? new Date(incomingMs).toISOString() : now);
             shopIdByKey.set(`${name.toLowerCase()}::${areaName}`, Number(res.lastInsertRowid));
           }
           counts.shops += 1;
+        }
+
+        for (const visit of snapshot.daily_visits ?? []) {
+          const visitDate = String(visit.visit_date ?? '').trim().slice(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(visitDate)) continue;
+          const areaName = String(visit.area_name ?? '').trim().toLowerCase();
+          const areaId = areaIdByName.get(areaName) ?? (visit.area_id ? Number(visit.area_id) : null);
+          if (!areaId) continue;
+          const existing = db.prepare('SELECT updated_at FROM daily_visits WHERE visit_date = ?').get(visitDate);
+          const incomingMs = parseIsoMs(visit.updated_at);
+          const existingMs = existing ? parseIsoMs(existing.updated_at) : null;
+          if (!existing || existingMs === null || incomingMs === null || incomingMs > existingMs) {
+            db.prepare(
+              `INSERT INTO daily_visits (visit_date, area_id, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(visit_date) DO UPDATE SET area_id = excluded.area_id, updated_at = excluded.updated_at`
+            ).run(visitDate, areaId, incomingMs !== null ? new Date(incomingMs).toISOString() : now);
+            counts.daily_visits += 1;
+          }
         }
 
         for (const order of snapshot.orders ?? []) {
@@ -921,12 +1089,60 @@ export function createSqliteStore(db) {
           const shopId = shopIdByKey.get(shopKey);
           if (!orderNumber || !areaId || !shopId) continue;
 
-          if (db.prepare('SELECT id FROM orders WHERE order_number = ?').get(orderNumber)) continue;
+          const existing = db.prepare(
+            'SELECT id, updated_at, created_by_user_id FROM orders WHERE order_number = ?'
+          ).get(orderNumber);
+          const incomingUpdatedAt = order.updated_at || order.created_at || now;
+          const incomingMs = parseIsoMs(incomingUpdatedAt) ?? Date.now();
+          const createdById = resolveUserIdByEmailSync(db, order.created_by_email, actorUserId);
+          const updatedById = resolveUserIdByEmailSync(db, order.updated_by_email, actorUserId);
+
+          if (existing) {
+            const existingMs = parseIsoMs(existing.updated_at);
+            // Stale overwrite protection: only update when incoming updated_at is strictly newer.
+            if (existingMs !== null && incomingMs <= existingMs) {
+              continue;
+            }
+            const existingId = Number(existing.id);
+            db.prepare(
+              `UPDATE orders
+               SET total_amount = ?, remarks = ?, updated_by_user_id = ?, updated_at = ?
+               WHERE id = ?`
+            ).run(
+              toNumberOrNull(order.total_amount),
+              order.remarks ?? null,
+              updatedById,
+              new Date(incomingMs).toISOString(),
+              existingId
+            );
+            db.prepare('DELETE FROM order_items WHERE order_id = ?').run(existingId);
+            for (const item of order.items ?? []) {
+              const productId = productIdByCode.get(String(item.product_code ?? '').trim().toLowerCase());
+              if (!productId) continue;
+              db.prepare(
+                `INSERT OR REPLACE INTO order_items (order_id, product_id, product_name, product_code, unit, quantity, free_quantity, unit_price, line_total)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              ).run(existingId, productId, item.product_name, item.product_code, item.unit, Number(item.quantity ?? 0), Number(item.free_quantity ?? 0), toNumberOrNull(item.unit_price), toNumberOrNull(item.line_total));
+            }
+            counts.ordersUpdated += 1;
+            continue;
+          }
 
           const oRes = db.prepare(
             `INSERT INTO orders (order_number, created_at, order_date, area_id, shop_id, total_amount, remarks, created_by_user_id, updated_by_user_id, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).run(orderNumber, order.created_at || now, order.order_date, areaId, shopId, toNumberOrNull(order.total_amount), order.remarks ?? null, Number(actorUserId), Number(actorUserId), now);
+          ).run(
+            orderNumber,
+            order.created_at || now,
+            order.order_date,
+            areaId,
+            shopId,
+            toNumberOrNull(order.total_amount),
+            order.remarks ?? null,
+            createdById,
+            updatedById,
+            new Date(incomingMs).toISOString()
+          );
           const orderId = Number(oRes.lastInsertRowid);
 
           for (const item of order.items ?? []) {
@@ -943,19 +1159,43 @@ export function createSqliteStore(db) {
       return counts;
     },
 
-    async pullSnapshot() {
-      const [areas, shops, products, orderSummaries] = await Promise.all([
+    async pullSnapshot({ ordersLimit = 200, ordersOffset = 0 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(ordersLimit) || 200, 1), 500);
+      const safeOffset = Math.max(Math.floor(Number(ordersOffset) || 0), 0);
+      const [areas, shops, products, daily_visits, users, orderSummaries, ordersTotal] = await Promise.all([
         this.listAreas(),
         this.listShops(),
         this.listProducts({ includeArchived: true }),
-        this.listOrders({ limit: 500 }),
+        this.listDailyVisits(),
+        this.listUsers(),
+        this.listOrders({ limit: safeLimit, offset: safeOffset }),
+        this.countOrders(),
       ]);
       const orders = [];
       for (const summary of orderSummaries) {
         const details = getOrderSync(db, summary.id);
         if (details) orders.push(details);
       }
-      return { areas, shops, products, orders };
+      return {
+        areas,
+        shops,
+        products,
+        daily_visits,
+        users: users.map((u) => ({
+          id: u.id,
+          username: u.username,
+          full_name: u.fullName,
+          email: u.email,
+          role: u.role,
+          approval_status: u.approvalStatus,
+          created_at: u.createdAt,
+        })),
+        orders,
+        ordersTotal,
+        ordersLimit: safeLimit,
+        ordersOffset: safeOffset,
+        hasMoreOrders: safeOffset + orders.length < ordersTotal,
+      };
     },
   };
 }

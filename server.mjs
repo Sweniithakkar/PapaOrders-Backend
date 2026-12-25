@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -176,7 +177,7 @@ export function createRecoveryServer({
       }
     });
 
-    if (method === 'OPTIONS') {
+        if (method === 'OPTIONS') {
       response.writeHead(204, {
         ...getCorsHeaders(),
         'access-control-max-age': '86400',
@@ -782,32 +783,110 @@ export function createRecoveryServer({
           return;
         }
 
-        // Orders: Salesman creates, BOTH Admin & Salesman edit
+        // Daily visits (both Admin and Salesman)
+        if (method === 'GET' && path === '/api/daily-visits') {
+          await requireAuth(request);
+          const visits = typeof store.listDailyVisits === 'function' ? await store.listDailyVisits() : [];
+          sendJson(response, 200, { daily_visits: visits });
+          return;
+        }
+        if (method === 'POST' && path === '/api/daily-visits') {
+          await requireAuth(request);
+          const body = await readJsonBody(request);
+          if (typeof store.saveDailyVisit !== 'function') {
+            throw httpError(501, 'Daily visit sync is not supported by this database store.');
+          }
+          const visit = await store.saveDailyVisit({
+            visitDate: body.visit_date ?? body.visitDate,
+            areaId: body.area_id ?? body.areaId,
+            areaName: body.area_name ?? body.areaName,
+            updatedAt: body.updated_at ?? body.updatedAt ?? null,
+          });
+          sendJson(response, 200, { daily_visit: visit });
+          return;
+        }
+
+        // Orders: Salesman creates (idempotent by orderNumber), BOTH Admin & Salesman edit
         if (method === 'GET' && path === '/api/orders') {
           await requireAuth(request);
           const date = url.searchParams.get('date');
           const shopFilter = url.searchParams.get('shopId');
-          const limit = url.searchParams.get('limit');
+          const limitParam = url.searchParams.get('limit');
+          const offsetParam = url.searchParams.get('offset');
+          const safeLimit = Math.min(Math.max(Number(limitParam) || 100, 1), 500);
+          const safeOffset = Math.max(Math.floor(Number(offsetParam) || 0), 0);
+          const orders = await store.listOrders({
+            date: date || null,
+            shopId: shopFilter ? Number(shopFilter) : null,
+            limit: safeLimit,
+            offset: safeOffset,
+          });
+          const total =
+            typeof store.countOrders === 'function'
+              ? await store.countOrders({
+                  date: date || null,
+                  shopId: shopFilter ? Number(shopFilter) : null,
+                })
+              : orders.length;
           sendJson(response, 200, {
-            orders: await store.listOrders({
-              date: date || null,
-              shopId: shopFilter ? Number(shopFilter) : null,
-              limit: limit ? Number(limit) : 100,
-            }),
+            orders,
+            total,
+            limit: safeLimit,
+            offset: safeOffset,
+            hasMore: safeOffset + orders.length < total,
           });
           return;
+        }
+        const byNumberMatch = /^\/api\/orders\/by-number\/([^/]+)$/.exec(path);
+        if (byNumberMatch) {
+          const orderNumber = decodeURIComponent(byNumberMatch[1]);
+          if (typeof store.getOrderByNumber !== 'function') {
+            throw httpError(501, 'Order lookup by number is not supported by this store.');
+          }
+          if (method === 'GET') {
+            await requireAuth(request);
+            const order = await store.getOrderByNumber(orderNumber);
+            if (!order) throw httpError(404, 'Order not found.');
+            sendJson(response, 200, { order });
+            return;
+          }
+          if (method === 'PUT') {
+            const user = await requireAuth(request);
+            const existing = await store.getOrderByNumber(orderNumber);
+            if (!existing) throw httpError(404, 'Order not found.');
+            const body = await readJsonBody(request);
+            const order = await store.updateOrder(Number(existing.id), {
+              items: body.items,
+              remarks: body.remarks ?? '',
+              updatedByUserId: Number(user.id),
+              clientUpdatedAt: body.clientUpdatedAt ?? body.updated_at ?? null,
+            });
+            sendJson(response, 200, { order });
+            return;
+          }
         }
         if (method === 'POST' && path === '/api/orders') {
           const user = await requireAuth(request, { salesmanOnly: true });
           const body = await readJsonBody(request);
+          const requestedOrderNumber = body.orderNumber ?? body.order_number ?? null;
+          let existingBefore = null;
+          if (requestedOrderNumber && typeof store.getOrderByNumber === 'function') {
+            existingBefore = await store.getOrderByNumber(String(requestedOrderNumber));
+          }
           const order = await store.createOrder({
             shopId: Number(body.shopId),
             date: String(body.date ?? ''),
             items: body.items,
             remarks: body.remarks ?? '',
             createdByUserId: Number(user.id),
+            orderNumber: requestedOrderNumber ? String(requestedOrderNumber) : null,
+            createdAt: body.createdAt ?? body.created_at ?? null,
           });
-          sendJson(response, 201, { order });
+          if (existingBefore) {
+            sendJson(response, 200, { order, duplicate: true });
+            return;
+          }
+          sendJson(response, 201, { order, duplicate: false });
           return;
         }
         const orderId = parseIdSegment(path, /^\/api\/orders\/(\d+)$/);
@@ -825,6 +904,7 @@ export function createRecoveryServer({
             items: body.items,
             remarks: body.remarks ?? '',
             updatedByUserId: Number(user.id),
+            clientUpdatedAt: body.clientUpdatedAt ?? body.updated_at ?? null,
           });
           sendJson(response, 200, { order });
           return;
@@ -923,7 +1003,16 @@ export function createRecoveryServer({
         }
         if (method === 'GET' && path === '/api/sync/pull') {
           await requireAuth(request);
-          sendJson(response, 200, await store.pullSnapshot());
+          const ordersLimit = url.searchParams.get('ordersLimit');
+          const ordersOffset = url.searchParams.get('ordersOffset');
+          sendJson(
+            response,
+            200,
+            await store.pullSnapshot({
+              ordersLimit: ordersLimit ? Number(ordersLimit) : 200,
+              ordersOffset: ordersOffset ? Number(ordersOffset) : 0,
+            })
+          );
           return;
         }
       }
@@ -940,9 +1029,198 @@ export function createRecoveryServer({
       if (statusCode >= 500) {
         console.error('[api-server]', error);
       }
-      sendJson(response, statusCode, { error: message });
+      const payload = { error: message };
+      if (error?.conflict) {
+        payload.conflict = true;
+        if (error.order) payload.order = error.order;
+      }
+      sendJson(response, statusCode, payload);
     }
   });
+}
+
+const CONFLICTING_PG_SSL_PARAMS = [
+  'sslmode',
+  'sslrootcert',
+  'sslcert',
+  'sslkey',
+  'ssl',
+  'uselibpqcompat',
+];
+
+function isLoopbackHost(hostname) {
+  const clean = String(hostname ?? '').toLowerCase();
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1' || clean === '[::1]';
+}
+
+function validatePemCertificate(pem, sourceLabel) {
+  const normalized = String(pem ?? '').replaceAll('\\n', '\n').trim();
+  if (
+    !normalized.includes('-----BEGIN CERTIFICATE-----') ||
+    !normalized.includes('-----END CERTIFICATE-----')
+  ) {
+    throw new Error(`Invalid PostgreSQL CA certificate from ${sourceLabel}: expected valid PEM content.`);
+  }
+  return normalized;
+}
+
+export function loadPostgresCaCertificate(env = process.env) {
+  const rawPem = String(env.SUPABASE_CA_CERT_PEM ?? '').trim();
+  if (rawPem) {
+    return {
+      ca: validatePemCertificate(rawPem, 'SUPABASE_CA_CERT_PEM'),
+      source: 'SUPABASE_CA_CERT_PEM',
+    };
+  }
+
+  const rawBase64 = String(env.SUPABASE_CA_CERT_BASE64 ?? '').trim();
+  if (rawBase64) {
+    const decoded = Buffer.from(rawBase64, 'base64').toString('utf8');
+    return {
+      ca: validatePemCertificate(decoded, 'SUPABASE_CA_CERT_BASE64'),
+      source: 'SUPABASE_CA_CERT_BASE64',
+    };
+  }
+
+  const certPath = String(env.SUPABASE_CA_CERT_PATH ?? env.PGSSLROOTCERT ?? '').trim();
+  const pathEnvName = String(env.SUPABASE_CA_CERT_PATH ?? '').trim()
+    ? 'SUPABASE_CA_CERT_PATH'
+    : 'PGSSLROOTCERT';
+  if (certPath) {
+    if (!existsSync(certPath)) {
+      throw new Error(`PostgreSQL CA certificate file specified by ${pathEnvName} was not found.`);
+    }
+    const content = readFileSync(certPath, 'utf8');
+    return {
+      ca: validatePemCertificate(content, pathEnvName),
+      source: pathEnvName,
+    };
+  }
+
+  return null;
+}
+
+export function buildPostgresPoolConfig(databaseUrl, env = process.env) {
+  const trimmed = String(databaseUrl ?? '').trim();
+  if (!trimmed) {
+    throw new Error('DATABASE_URL is empty.');
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(trimmed);
+  } catch {
+    throw new Error('DATABASE_URL must be a valid PostgreSQL connection URL.');
+  }
+
+  const rawSslMode = (parsedUrl.searchParams.get('sslmode') ?? '').trim().toLowerCase();
+  const hasExplicitRootCertParam = parsedUrl.searchParams.has('sslrootcert');
+  if (hasExplicitRootCertParam && !env.PGSSLROOTCERT && !env.SUPABASE_CA_CERT_PATH && !env.SUPABASE_CA_CERT_PEM && !env.SUPABASE_CA_CERT_BASE64) {
+    throw new Error('Use SUPABASE_CA_CERT_PATH, PGSSLROOTCERT, SUPABASE_CA_CERT_PEM, or SUPABASE_CA_CERT_BASE64 instead of sslrootcert query parameter.');
+  }
+
+  for (const param of CONFLICTING_PG_SSL_PARAMS) {
+    parsedUrl.searchParams.delete(param);
+  }
+
+  const connectTimeoutMs = Number(env.PG_CONNECT_TIMEOUT_MS ?? 10_000);
+  const connectionTimeoutMillis =
+    Number.isFinite(connectTimeoutMs) && connectTimeoutMs >= 1000 ? connectTimeoutMs : 10_000;
+
+  const loadedCa = loadPostgresCaCertificate(env);
+  if (loadedCa) {
+    return {
+      connectionString: parsedUrl.toString(),
+      connectionTimeoutMillis,
+      ssl: {
+        ca: loadedCa.ca,
+        rejectUnauthorized: true,
+        servername: parsedUrl.hostname,
+      },
+      _caSource: loadedCa.source,
+    };
+  }
+
+  // Only allow plaintext on loopback when sslmode=disable is explicitly requested.
+  if (rawSslMode === 'disable' && isLoopbackHost(parsedUrl.hostname)) {
+    return {
+      connectionString: parsedUrl.toString(),
+      connectionTimeoutMillis,
+      ssl: false,
+      _caSource: null,
+    };
+  }
+
+  return {
+    connectionString: parsedUrl.toString(),
+    connectionTimeoutMillis,
+    ssl: {
+      rejectUnauthorized: true,
+      servername: parsedUrl.hostname,
+    },
+    _caSource: null,
+  };
+}
+
+export function createShutdownHandler({
+  server,
+  store,
+  logger = console,
+  exit = (code) => process.exit(code),
+  forceTimeoutMs = 10_000,
+} = {}) {
+  let shuttingDown = false;
+  let shutdownPromise = null;
+
+  return function handleShutdown(signal = 'SIGTERM') {
+    if (shuttingDown) {
+      return shutdownPromise;
+    }
+    shuttingDown = true;
+    logger.log(`[api-server] Received ${signal}; shutting down gracefully...`);
+
+    const forceTimer = setTimeout(() => {
+      logger.error('[api-server] Graceful shutdown timed out; forcing exit.');
+      exit(1);
+    }, forceTimeoutMs);
+    if (typeof forceTimer.unref === 'function') {
+      forceTimer.unref();
+    }
+
+    shutdownPromise = (async () => {
+      let exitCode = 0;
+      try {
+        if (server) {
+          await new Promise((resolveClose, rejectClose) => {
+            if (typeof server.close === 'function') {
+              server.close((err) => {
+                if (err && err.code !== 'ERR_SERVER_NOT_RUNNING') rejectClose(err);
+                else resolveClose();
+              });
+              if (typeof server.closeAllConnections === 'function') {
+                server.closeAllConnections();
+              }
+            } else {
+              resolveClose();
+            }
+          });
+        }
+        if (store && typeof store.close === 'function') {
+          await store.close();
+        }
+        logger.log('[api-server] Shutdown complete.');
+      } catch (error) {
+        exitCode = 1;
+        logger.error('[api-server] Error during shutdown:', error instanceof Error ? error.message : String(error));
+      } finally {
+        clearTimeout(forceTimer);
+      }
+      exit(exitCode);
+      return exitCode;
+    })();
+
+    return shutdownPromise;
+  };
 }
 
 async function startFromCli() {
@@ -961,10 +1239,23 @@ async function startFromCli() {
   let store = null;
   if (databaseUrl) {
     const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: databaseUrl });
-    await initializePostgresSchema(pool);
+    const { _caSource, ...poolConfig } = buildPostgresPoolConfig(databaseUrl, process.env);
+    const pool = new Pool(poolConfig);
+    try {
+      await initializePostgresSchema(pool);
+    } catch (error) {
+      await pool.end().catch(() => undefined);
+      if (String(error?.code ?? '') === 'SELF_SIGNED_CERT_IN_CHAIN') {
+        throw new Error(
+          'PostgreSQL TLS verification failed (SELF_SIGNED_CERT_IN_CHAIN). Configure SUPABASE_CA_CERT_PATH, PGSSLROOTCERT, SUPABASE_CA_CERT_PEM, or SUPABASE_CA_CERT_BASE64 with the official Supabase Root CA certificate.'
+        );
+      }
+      throw error;
+    }
     store = createPostgresStore(pool);
-    console.log('[api-server] PostgreSQL connected and schema verified.');
+    console.log(
+      `[api-server] PostgreSQL connected and schema verified (strict TLS${_caSource ? `, CA=${_caSource}` : ''}).`
+    );
   } else {
     const sqlitePath = resolveCentralSqlitePath();
     const { db, dbPath } = openCentralSqliteDatabase(sqlitePath);
@@ -983,6 +1274,13 @@ async function startFromCli() {
     otpHashSecret,
     googleWebClientId,
     recoverySigningSecret,
+  });
+  const shutdown = createShutdownHandler({ server, store });
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
   });
   server.listen(port, host, () => {
     console.log(`[api-server] listening on http://${host}:${port}`);

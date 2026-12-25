@@ -16,6 +16,32 @@ function toNumberOrNull(value) {
   return Number.isFinite(num) ? num : null;
 }
 
+function toIsoOrNull(value) {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : String(value);
+}
+
+function parseIsoMs(value) {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+async function resolveUserIdByEmail(runner, email, fallbackId = null) {
+  const clean = String(email ?? '').trim().toLowerCase();
+  if (clean) {
+    const res = await runner.query(
+      'SELECT id FROM users WHERE email IS NOT NULL AND LOWER(email) = LOWER($1) LIMIT 1',
+      [clean]
+    );
+    if (res.rowCount > 0) return Number(res.rows[0].id);
+  }
+  return fallbackId !== null && fallbackId !== undefined ? Number(fallbackId) : null;
+}
+
 function sanitizeUser(row) {
   if (!row) return null;
   return {
@@ -25,9 +51,21 @@ function sanitizeUser(row) {
     email: row.email ?? null,
     role: row.role,
     approvalStatus: row.approval_status,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: toIsoOrNull(row.created_at),
+    updatedAt: toIsoOrNull(row.updated_at),
   };
+}
+
+function formatDateOnly(value) {
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) return '';
+    // Use local calendar getters so positive-offset hosts (e.g. IST) never shift DATE backward via UTC.
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, '0');
+    const d = String(value.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return String(value ?? '').slice(0, 10);
 }
 
 function mapOrderRow(row) {
@@ -35,7 +73,7 @@ function mapOrderRow(row) {
     id: Number(row.id),
     order_number: row.order_number,
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
-    order_date: row.order_date instanceof Date ? row.order_date.toISOString().slice(0, 10) : String(row.order_date).slice(0, 10),
+    order_date: formatDateOnly(row.order_date),
     area_id: Number(row.area_id),
     area_name: row.area_name,
     shop_id: Number(row.shop_id),
@@ -47,9 +85,11 @@ function mapOrderRow(row) {
     remarks: row.remarks ?? null,
     created_by_user_id: toNumberOrNull(row.created_by_user_id),
     created_by_name: row.created_by_name ?? null,
+    created_by_email: row.created_by_email ?? null,
     updated_by_user_id: toNumberOrNull(row.updated_by_user_id),
     updated_by_name: row.updated_by_name ?? null,
-    updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : (row.updated_at ?? null),
+    updated_by_email: row.updated_by_email ?? null,
+    updated_at: toIsoOrNull(row.updated_at),
   };
 }
 
@@ -75,6 +115,14 @@ export async function initializePostgresSchema(pool) {
 
 export function createPostgresStore(pool) {
   return {
+    engine: 'postgres',
+
+    async close() {
+      if (pool && typeof pool.end === 'function') {
+        await pool.end();
+      }
+    },
+
     async ping() {
       await pool.query('SELECT 1');
       return true;
@@ -141,12 +189,21 @@ export function createPostgresStore(pool) {
           }
         }
 
+        let assignedUsername = String(username ?? email).trim();
+        const dupUsername = await client.query(
+          'SELECT id FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1',
+          [assignedUsername]
+        );
+        if (dupUsername.rowCount > 0) {
+          assignedUsername = `${String(email).trim().toLowerCase().split('@')[0]}-${Date.now()}`;
+        }
+
         try {
           const res = await client.query(
             `INSERT INTO users (username, full_name, email, role, approval_status, password_salt, password_hash, password_scheme)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              RETURNING *`,
-            [username, fullName ?? null, email, normalizedRole, approvalStatus, passwordSalt, passwordHash, passwordScheme]
+            [assignedUsername, fullName ?? null, email, normalizedRole, approvalStatus, passwordSalt, passwordHash, passwordScheme]
           );
           return sanitizeUser(res.rows[0]);
         } catch (error) {
@@ -351,11 +408,20 @@ export function createPostgresStore(pool) {
           [cleanEmail]
         );
 
+        let assignedUsername = cleanEmail;
+        const dupUsername = await client.query(
+          'SELECT id FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1',
+          [assignedUsername]
+        );
+        if (dupUsername.rowCount > 0) {
+          assignedUsername = `${cleanEmail.split('@')[0]}-${Date.now()}`;
+        }
+
         const res = await client.query(
           `INSERT INTO users (username, full_name, email, role, approval_status, password_salt, password_hash, password_scheme)
            VALUES ($1, $2, $3, $4, 'approved', $5, $6, $7)
            RETURNING *`,
-          [cleanEmail, fullName ?? null, cleanEmail, normalizedRole, passwordSalt, passwordHash, passwordScheme]
+          [assignedUsername, fullName ?? null, cleanEmail, normalizedRole, passwordSalt, passwordHash, passwordScheme]
         );
         return sanitizeUser(res.rows[0]);
       });
@@ -436,8 +502,8 @@ export function createPostgresStore(pool) {
     },
 
     async listAreas() {
-      const res = await pool.query('SELECT id, name FROM areas ORDER BY LOWER(name)');
-      return res.rows.map((r) => ({ id: Number(r.id), name: r.name }));
+      const res = await pool.query('SELECT id, name, updated_at FROM areas ORDER BY LOWER(name)');
+      return res.rows.map((r) => ({ id: Number(r.id), name: r.name, updated_at: toIsoOrNull(r.updated_at) }));
     },
 
     async saveArea(name, id) {
@@ -446,44 +512,104 @@ export function createPostgresStore(pool) {
       try {
         if (id) {
           const res = await pool.query(
-            'UPDATE areas SET name = $1, updated_at = NOW() WHERE id = $2 RETURNING id, name',
+            'UPDATE areas SET name = $1, updated_at = NOW() WHERE id = $2 RETURNING id, name, updated_at',
             [cleanName, id]
           );
           if (res.rowCount !== 1) throw httpError(404, 'Area not found.');
-          return { id: Number(res.rows[0].id), name: res.rows[0].name };
+          return { id: Number(res.rows[0].id), name: res.rows[0].name, updated_at: toIsoOrNull(res.rows[0].updated_at) };
         }
         const res = await pool.query(
-          'INSERT INTO areas (name) VALUES ($1) RETURNING id, name',
+          'INSERT INTO areas (name) VALUES ($1) RETURNING id, name, updated_at',
           [cleanName]
         );
-        return { id: Number(res.rows[0].id), name: res.rows[0].name };
+        return { id: Number(res.rows[0].id), name: res.rows[0].name, updated_at: toIsoOrNull(res.rows[0].updated_at) };
       } catch (error) {
         if (error?.code === '23505') throw httpError(409, 'An area with that name already exists.');
         throw error;
       }
     },
 
+    async listDailyVisits() {
+      const res = await pool.query(
+        `SELECT dv.visit_date::text AS visit_date, dv.area_id, a.name AS area_name, dv.updated_at
+         FROM daily_visits dv
+         JOIN areas a ON a.id = dv.area_id
+         ORDER BY dv.visit_date DESC`
+      );
+      return res.rows.map((r) => ({
+        visit_date: formatDateOnly(r.visit_date),
+        area_id: Number(r.area_id),
+        area_name: r.area_name,
+        updated_at: toIsoOrNull(r.updated_at),
+      }));
+    },
+
+    async saveDailyVisit({ visitDate, areaId, areaName, updatedAt = null }) {
+      const cleanDate = String(visitDate ?? '').trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+        throw httpError(400, 'Enter a valid visit date (YYYY-MM-DD).');
+      }
+      let resolvedAreaId = areaId ? Number(areaId) : null;
+      if (!resolvedAreaId && areaName) {
+        const areaRes = await pool.query(
+          'SELECT id FROM areas WHERE LOWER(name) = LOWER($1) LIMIT 1',
+          [String(areaName).trim()]
+        );
+        if (areaRes.rowCount > 0) resolvedAreaId = Number(areaRes.rows[0].id);
+      }
+      if (!resolvedAreaId || !Number.isInteger(resolvedAreaId) || resolvedAreaId < 1) {
+        throw httpError(400, 'Select a valid area.');
+      }
+      const areaCheck = await pool.query('SELECT id, name FROM areas WHERE id = $1 LIMIT 1', [resolvedAreaId]);
+      if (areaCheck.rowCount === 0) throw httpError(404, 'Area not found.');
+
+      const incomingMs = parseIsoMs(updatedAt);
+      const effectiveUpdatedAt = incomingMs !== null ? new Date(incomingMs).toISOString() : new Date().toISOString();
+      await pool.query(
+        `INSERT INTO daily_visits (visit_date, area_id, updated_at)
+         VALUES ($1::date, $2, $3::timestamptz)
+         ON CONFLICT (visit_date) DO UPDATE
+           SET area_id = EXCLUDED.area_id, updated_at = EXCLUDED.updated_at
+           WHERE daily_visits.updated_at IS NULL OR EXCLUDED.updated_at >= daily_visits.updated_at`,
+        [cleanDate, resolvedAreaId, effectiveUpdatedAt]
+      );
+      const savedRes = await pool.query(
+        `SELECT dv.visit_date::text AS visit_date, dv.area_id, a.name AS area_name, dv.updated_at
+         FROM daily_visits dv
+         JOIN areas a ON a.id = dv.area_id
+         WHERE dv.visit_date = $1::date`,
+        [cleanDate]
+      );
+      const saved = savedRes.rows[0];
+      return {
+        visit_date: formatDateOnly(saved.visit_date),
+        area_id: Number(saved.area_id),
+        area_name: saved.area_name,
+        updated_at: toIsoOrNull(saved.updated_at),
+      };
+    },
+
     async listShops({ search = '', areaId = null } = {}) {
       const q = `%${String(search).trim()}%`;
       const res = await pool.query(
-        `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address
+        `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address, s.updated_at
          FROM shops s JOIN areas a ON a.id = s.area_id
          WHERE ($1::bigint IS NULL OR s.area_id = $1::bigint)
            AND (s.name ILIKE $2 OR COALESCE(s.owner_name, '') ILIKE $2 OR COALESCE(s.mobile, '') ILIKE $2)
          ORDER BY LOWER(s.name)`,
         [areaId, q]
       );
-      return res.rows.map((r) => ({ ...r, id: Number(r.id), area_id: Number(r.area_id) }));
+      return res.rows.map((r) => ({ ...r, id: Number(r.id), area_id: Number(r.area_id), updated_at: toIsoOrNull(r.updated_at) }));
     },
 
     async getShop(id) {
       const res = await pool.query(
-        `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address
+        `SELECT s.id, s.name, s.owner_name, s.mobile, s.area_id, a.name AS area_name, s.address, s.updated_at
          FROM shops s JOIN areas a ON a.id = s.area_id WHERE s.id = $1 LIMIT 1`,
         [id]
       );
       const r = res.rows[0];
-      return r ? { ...r, id: Number(r.id), area_id: Number(r.area_id) } : null;
+      return r ? { ...r, id: Number(r.id), area_id: Number(r.area_id), updated_at: toIsoOrNull(r.updated_at) } : null;
     },
 
     async saveShop(input, userId, id) {
@@ -516,7 +642,7 @@ export function createPostgresStore(pool) {
 
     async listProducts({ includeArchived = false } = {}) {
       const res = await pool.query(
-        `SELECT id, name, code, unit, price, is_active
+        `SELECT id, name, code, unit, price, is_active, updated_at
          FROM products
          WHERE ($1::boolean = TRUE OR is_active = TRUE)
          ORDER BY is_active DESC, LOWER(name)`,
@@ -529,6 +655,7 @@ export function createPostgresStore(pool) {
         unit: r.unit,
         price: toNumberOrNull(r.price),
         is_active: r.is_active ? 1 : 0,
+        updated_at: toIsoOrNull(r.updated_at),
       }));
     },
 
@@ -539,24 +666,25 @@ export function createPostgresStore(pool) {
       const price = input.price === null || input.price === undefined || input.price === '' ? null : Number(input.price);
       if (!name) throw httpError(400, 'Enter a product name.');
       if (price !== null && (!Number.isFinite(price) || price < 0)) throw httpError(400, 'Enter a valid price.');
+      const isActive = input.is_active === undefined ? true : Boolean(input.is_active);
       try {
         if (id) {
           const res = await pool.query(
-            `UPDATE products SET name = $1, code = $2, unit = $3, price = $4, is_active = TRUE, updated_at = NOW()
-             WHERE id = $5 RETURNING id, name, code, unit, price, is_active`,
-            [name, code, unit, price, id]
+            `UPDATE products SET name = $1, code = $2, unit = $3, price = $4, is_active = $5, updated_at = NOW()
+             WHERE id = $6 RETURNING id, name, code, unit, price, is_active, updated_at`,
+            [name, code, unit, price, isActive, id]
           );
           if (res.rowCount !== 1) throw httpError(404, 'Product not found.');
           const r = res.rows[0];
-          return { ...r, id: Number(r.id), price: toNumberOrNull(r.price), is_active: r.is_active ? 1 : 0 };
+          return { ...r, id: Number(r.id), price: toNumberOrNull(r.price), is_active: r.is_active ? 1 : 0, updated_at: toIsoOrNull(r.updated_at) };
         }
         const res = await pool.query(
-          `INSERT INTO products (name, code, unit, price)
-           VALUES ($1, $2, $3, $4) RETURNING id, name, code, unit, price, is_active`,
-          [name, code, unit, price]
+          `INSERT INTO products (name, code, unit, price, is_active)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id, name, code, unit, price, is_active, updated_at`,
+          [name, code, unit, price, isActive]
         );
         const r = res.rows[0];
-        return { ...r, id: Number(r.id), price: toNumberOrNull(r.price), is_active: r.is_active ? 1 : 0 };
+        return { ...r, id: Number(r.id), price: toNumberOrNull(r.price), is_active: r.is_active ? 1 : 0, updated_at: toIsoOrNull(r.updated_at) };
       } catch (error) {
         if (error?.code === '23505') throw httpError(409, 'A product with that code already exists.');
         throw error;
@@ -571,29 +699,52 @@ export function createPostgresStore(pool) {
       if (res.rowCount !== 1) throw httpError(404, 'Product not found.');
     },
 
-    async createOrder({ shopId, date, items, remarks, createdByUserId }) {
+    async createOrder({ shopId, date, items, remarks, createdByUserId, orderNumber = null, createdAt = null }) {
+      const cleanDate = String(date ?? '').trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+        throw httpError(400, 'Enter a valid order date (YYYY-MM-DD).');
+      }
       if (!Array.isArray(items) || !items.length) {
         throw httpError(400, 'Add at least one product with a quantity.');
       }
+      const cleanOrderNumber = orderNumber ? String(orderNumber).trim() : null;
+      if (cleanOrderNumber && (cleanOrderNumber.length > 120 || !/^[A-Za-z0-9._-]+$/.test(cleanOrderNumber))) {
+        throw httpError(400, 'Invalid order number format.');
+      }
       return withTx(pool, async (client) => {
+        // Idempotent retry: serialize same order_number so concurrent retries return the existing order.
+        if (cleanOrderNumber) {
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [cleanOrderNumber]);
+          const existingOrder = await client.query(
+            'SELECT id FROM orders WHERE order_number = $1 LIMIT 1',
+            [cleanOrderNumber]
+          );
+          if (existingOrder.rowCount > 0) {
+            return this.getOrder(Number(existingOrder.rows[0].id), client);
+          }
+        }
+
         const shopRes = await client.query('SELECT id, area_id FROM shops WHERE id = $1', [shopId]);
         const shop = shopRes.rows[0];
         if (!shop) throw httpError(404, 'The selected shop no longer exists.');
 
+        const nowIso = new Date().toISOString();
+        const createdMs = parseIsoMs(createdAt);
+        const effectiveCreatedAt = createdMs !== null ? new Date(createdMs).toISOString() : nowIso;
         const suffix = Math.floor(Math.random() * 1_000_000).toString().padStart(6, '0');
-        const orderNumber = `PO-${String(date).replaceAll('-', '')}-${Date.now()}-${suffix}`;
+        const assignedOrderNumber = cleanOrderNumber || `PO-${cleanDate.replaceAll('-', '')}-${Date.now()}-${suffix}`;
         const orderRes = await client.query(
-          `INSERT INTO orders (order_number, order_date, area_id, shop_id, total_amount, remarks, created_by_user_id, updated_by_user_id)
-           VALUES ($1, $2, $3, $4, NULL, $5, $6, $6) RETURNING id`,
-          [orderNumber, date, shop.area_id, shop.id, String(remarks ?? '').trim() || null, createdByUserId]
+          `INSERT INTO orders (order_number, created_at, order_date, area_id, shop_id, total_amount, remarks, created_by_user_id, updated_by_user_id, updated_at)
+           VALUES ($1, $2::timestamptz, $3::date, $4, $5, NULL, $6, $7, $7, $8::timestamptz) RETURNING id`,
+          [assignedOrderNumber, effectiveCreatedAt, cleanDate, shop.area_id, shop.id, String(remarks ?? '').trim() || null, createdByUserId, nowIso]
         );
         const orderId = Number(orderRes.rows[0].id);
 
         await client.query(
           `INSERT INTO daily_visits (visit_date, area_id, updated_at)
-           VALUES ($1, $2, NOW())
-           ON CONFLICT (visit_date) DO UPDATE SET area_id = EXCLUDED.area_id, updated_at = NOW()`,
-          [date, shop.area_id]
+           VALUES ($1::date, $2, $3::timestamptz)
+           ON CONFLICT (visit_date) DO UPDATE SET area_id = EXCLUDED.area_id, updated_at = EXCLUDED.updated_at`,
+          [cleanDate, shop.area_id, nowIso]
         );
 
         let totalAmount = 0;
@@ -626,13 +777,32 @@ export function createPostgresStore(pool) {
       });
     },
 
-    async updateOrder(orderId, { items, remarks, updatedByUserId }) {
+    async getOrderByNumber(orderNumber) {
+      const clean = String(orderNumber ?? '').trim();
+      if (!clean) return null;
+      const res = await pool.query('SELECT id FROM orders WHERE order_number = $1 LIMIT 1', [clean]);
+      return res.rowCount > 0 ? this.getOrder(Number(res.rows[0].id)) : null;
+    },
+
+    async updateOrder(orderId, { items, remarks, updatedByUserId, clientUpdatedAt = null }) {
       if (!Array.isArray(items) || !items.length) {
         throw httpError(400, 'Add at least one product with a quantity.');
       }
       return withTx(pool, async (client) => {
-        const exists = await client.query('SELECT id FROM orders WHERE id = $1', [orderId]);
+        const exists = await client.query('SELECT id, updated_at FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
         if (exists.rowCount !== 1) throw httpError(404, 'Order not found.');
+
+        const clientMs = parseIsoMs(clientUpdatedAt);
+        const existingMs = parseIsoMs(exists.rows[0].updated_at);
+        if (clientMs !== null && existingMs !== null && existingMs > clientMs) {
+          const conflictError = httpError(
+            409,
+            'A newer version of this order exists on the server. Sync latest changes before editing.'
+          );
+          conflictError.conflict = true;
+          conflictError.order = await this.getOrder(orderId, client);
+          throw conflictError;
+        }
 
         const prevRes = await client.query('SELECT * FROM order_items WHERE order_id = $1', [orderId]);
         const prevByProduct = new Map(prevRes.rows.map((row) => [Number(row.product_id), row]));
@@ -676,16 +846,30 @@ export function createPostgresStore(pool) {
       });
     },
 
-    async listOrders({ date = null, shopId = null, limit = 100 } = {}) {
+    async countOrders({ date = null, shopId = null } = {}) {
       const res = await pool.query(
-        `SELECT o.id, o.order_number, o.created_at, o.order_date, o.area_id, a.name AS area_name,
+        `SELECT COUNT(*) AS total FROM orders o
+         WHERE ($1::date IS NULL OR o.order_date = $1::date)
+           AND ($2::bigint IS NULL OR o.shop_id = $2::bigint)`,
+        [date, shopId]
+      );
+      return Number(res.rows[0]?.total ?? 0);
+    },
+
+    async listOrders({ date = null, shopId = null, limit = 100, offset = 0 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+      const safeOffset = Math.max(Math.floor(Number(offset) || 0), 0);
+      const res = await pool.query(
+        `SELECT o.id, o.order_number, o.created_at, o.order_date::text AS order_date, o.area_id, a.name AS area_name,
           o.shop_id, s.name AS shop_name, COUNT(oi.id) AS item_count,
           COALESCE(SUM(oi.quantity), 0) AS total_quantity,
           COALESCE(SUM(oi.free_quantity), 0) AS total_free_quantity,
           o.total_amount, o.remarks, o.created_by_user_id,
           COALESCE(cu.full_name, cu.username) AS created_by_name,
+          cu.email AS created_by_email,
           o.updated_by_user_id,
           COALESCE(uu.full_name, uu.username) AS updated_by_name,
+          uu.email AS updated_by_email,
           o.updated_at
          FROM orders o
          JOIN shops s ON s.id = o.shop_id
@@ -695,24 +879,26 @@ export function createPostgresStore(pool) {
          LEFT JOIN order_items oi ON oi.order_id = o.id
          WHERE ($1::date IS NULL OR o.order_date = $1::date)
            AND ($2::bigint IS NULL OR o.shop_id = $2::bigint)
-         GROUP BY o.id, a.name, s.name, cu.full_name, cu.username, uu.full_name, uu.username
-         ORDER BY o.created_at DESC
-         LIMIT $3`,
-        [date, shopId, Math.min(Math.max(Number(limit) || 100, 1), 500)]
+         GROUP BY o.id, a.name, s.name, cu.full_name, cu.username, cu.email, uu.full_name, uu.username, uu.email
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT $3 OFFSET $4`,
+        [date, shopId, safeLimit, safeOffset]
       );
       return res.rows.map(mapOrderRow);
     },
 
     async getOrder(id, runner = pool) {
       const res = await runner.query(
-        `SELECT o.id, o.order_number, o.created_at, o.order_date, o.area_id, a.name AS area_name,
+        `SELECT o.id, o.order_number, o.created_at, o.order_date::text AS order_date, o.area_id, a.name AS area_name,
           o.shop_id, s.name AS shop_name, COUNT(oi.id) AS item_count,
           COALESCE(SUM(oi.quantity), 0) AS total_quantity,
           COALESCE(SUM(oi.free_quantity), 0) AS total_free_quantity,
           o.total_amount, o.remarks, o.created_by_user_id,
           COALESCE(cu.full_name, cu.username) AS created_by_name,
+          cu.email AS created_by_email,
           o.updated_by_user_id,
           COALESCE(uu.full_name, uu.username) AS updated_by_name,
+          uu.email AS updated_by_email,
           o.updated_at
          FROM orders o
          JOIN shops s ON s.id = o.shop_id
@@ -721,7 +907,7 @@ export function createPostgresStore(pool) {
          LEFT JOIN users uu ON uu.id = o.updated_by_user_id
          LEFT JOIN order_items oi ON oi.order_id = o.id
          WHERE o.id = $1
-         GROUP BY o.id, a.name, s.name, cu.full_name, cu.username, uu.full_name, uu.username`,
+         GROUP BY o.id, a.name, s.name, cu.full_name, cu.username, cu.email, uu.full_name, uu.username, uu.email`,
         [id]
       );
       if (!res.rows[0]) return null;
@@ -816,59 +1002,129 @@ export function createPostgresStore(pool) {
     },
 
     async upsertSnapshot(snapshot, actorUserId) {
-      const counts = { areas: 0, products: 0, shops: 0, orders: 0 };
+      const counts = { areas: 0, products: 0, shops: 0, orders: 0, ordersUpdated: 0, daily_visits: 0 };
+      const nowIso = new Date().toISOString();
       await withTx(pool, async (client) => {
         const areaIdByName = new Map();
+        const existingAreas = await client.query('SELECT id, name FROM areas');
+        for (const a of existingAreas.rows) {
+          areaIdByName.set(String(a.name).trim().toLowerCase(), Number(a.id));
+        }
         for (const area of snapshot.areas ?? []) {
           const name = String(area.name ?? '').trim();
           if (!name) continue;
-          const res = await client.query(
-            `INSERT INTO areas (name) VALUES ($1)
-             ON CONFLICT ((LOWER(name))) DO UPDATE SET updated_at = NOW()
+          const updatedAt = toIsoOrNull(area.updated_at) ?? nowIso;
+          const inserted = await client.query(
+            `INSERT INTO areas (name, updated_at)
+             VALUES ($1, $2::timestamptz)
+             ON CONFLICT (LOWER(name)) DO NOTHING
              RETURNING id`,
-            [name]
+            [name, updatedAt]
           );
-          areaIdByName.set(name.toLowerCase(), Number(res.rows[0].id));
+          let areaId = inserted.rows[0]?.id ? Number(inserted.rows[0].id) : null;
+          if (!areaId) {
+            const found = await client.query(
+              'SELECT id FROM areas WHERE LOWER(name) = LOWER($1) LIMIT 1',
+              [name]
+            );
+            areaId = Number(found.rows[0].id);
+          }
+          areaIdByName.set(name.toLowerCase(), areaId);
           counts.areas += 1;
         }
 
         const productIdByCode = new Map();
+        const existingProducts = await client.query('SELECT id, code FROM products');
+        for (const p of existingProducts.rows) {
+          productIdByCode.set(String(p.code).trim().toLowerCase(), Number(p.id));
+        }
         for (const product of snapshot.products ?? []) {
           const code = String(product.code ?? '').trim();
           const name = String(product.name ?? '').trim();
           if (!code || !name) continue;
-          const res = await client.query(
-            `INSERT INTO products (name, code, unit, price, is_active)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT ((LOWER(code))) DO UPDATE
-               SET name = EXCLUDED.name, unit = EXCLUDED.unit, price = EXCLUDED.price,
-                   is_active = EXCLUDED.is_active, updated_at = NOW()
+          const updatedAt = toIsoOrNull(product.updated_at) ?? nowIso;
+          const upserted = await client.query(
+            `INSERT INTO products (name, code, unit, price, is_active, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
+             ON CONFLICT (LOWER(code)) DO UPDATE
+               SET name = EXCLUDED.name,
+                   unit = EXCLUDED.unit,
+                   price = EXCLUDED.price,
+                   is_active = EXCLUDED.is_active,
+                   updated_at = EXCLUDED.updated_at
+               WHERE products.updated_at IS NULL OR EXCLUDED.updated_at >= products.updated_at
              RETURNING id`,
-            [name, code, product.unit || 'piece', toNumberOrNull(product.price), Boolean(product.is_active)]
+            [name, code, product.unit || 'piece', toNumberOrNull(product.price), Boolean(product.is_active), updatedAt]
           );
-          productIdByCode.set(code.toLowerCase(), Number(res.rows[0].id));
+          let productId = upserted.rows[0]?.id ? Number(upserted.rows[0].id) : null;
+          if (!productId) {
+            const found = await client.query(
+              'SELECT id FROM products WHERE LOWER(code) = LOWER($1) LIMIT 1',
+              [code]
+            );
+            productId = Number(found.rows[0].id);
+          }
+          productIdByCode.set(code.toLowerCase(), productId);
           counts.products += 1;
         }
 
         const shopIdByKey = new Map();
+        const existingShops = await client.query(
+          'SELECT s.id, s.name, a.name AS area_name FROM shops s JOIN areas a ON a.id = s.area_id'
+        );
+        for (const s of existingShops.rows) {
+          shopIdByKey.set(
+            `${String(s.name).trim().toLowerCase()}::${String(s.area_name).trim().toLowerCase()}`,
+            Number(s.id)
+          );
+        }
         for (const shop of snapshot.shops ?? []) {
           const name = String(shop.name ?? '').trim();
           const areaName = String(shop.area_name ?? '').trim().toLowerCase();
           const areaId = areaIdByName.get(areaName);
           if (!name || !areaId) continue;
-          const res = await client.query(
-            `INSERT INTO shops (name, owner_name, mobile, area_id, address, created_by_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT ((LOWER(name)), area_id) DO UPDATE
+          const updatedAt = toIsoOrNull(shop.updated_at) ?? nowIso;
+          const upserted = await client.query(
+            `INSERT INTO shops (name, owner_name, mobile, area_id, address, created_by_user_id, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz)
+             ON CONFLICT (LOWER(name), area_id) DO UPDATE
                SET owner_name = COALESCE(EXCLUDED.owner_name, shops.owner_name),
                    mobile = COALESCE(EXCLUDED.mobile, shops.mobile),
                    address = COALESCE(EXCLUDED.address, shops.address),
-                   updated_at = NOW()
+                   updated_at = EXCLUDED.updated_at
+               WHERE shops.updated_at IS NULL OR EXCLUDED.updated_at >= shops.updated_at
              RETURNING id`,
-            [name, shop.owner_name ?? null, shop.mobile ?? null, areaId, shop.address ?? null, actorUserId]
+            [name, shop.owner_name ?? null, shop.mobile ?? null, areaId, shop.address ?? null, actorUserId, updatedAt]
           );
-          shopIdByKey.set(`${name.toLowerCase()}::${areaName}`, Number(res.rows[0].id));
+          let shopId = upserted.rows[0]?.id ? Number(upserted.rows[0].id) : null;
+          if (!shopId) {
+            const found = await client.query(
+              'SELECT id FROM shops WHERE LOWER(name) = LOWER($1) AND area_id = $2 LIMIT 1',
+              [name, areaId]
+            );
+            shopId = Number(found.rows[0].id);
+          }
+          shopIdByKey.set(`${name.toLowerCase()}::${areaName}`, shopId);
           counts.shops += 1;
+        }
+
+        for (const visit of snapshot.daily_visits ?? []) {
+          const visitDate = String(visit.visit_date ?? '').trim().slice(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(visitDate)) continue;
+          const areaName = String(visit.area_name ?? '').trim().toLowerCase();
+          const areaId = areaIdByName.get(areaName) ?? (visit.area_id ? Number(visit.area_id) : null);
+          if (!areaId) continue;
+          const updatedAt = toIsoOrNull(visit.updated_at) ?? nowIso;
+          const res = await client.query(
+            `INSERT INTO daily_visits (visit_date, area_id, updated_at)
+             VALUES ($1::date, $2, $3::timestamptz)
+             ON CONFLICT (visit_date) DO UPDATE
+               SET area_id = EXCLUDED.area_id,
+                   updated_at = EXCLUDED.updated_at
+               WHERE daily_visits.updated_at IS NULL OR EXCLUDED.updated_at > daily_visits.updated_at`,
+            [visitDate, areaId, updatedAt]
+          );
+          if (res.rowCount > 0) counts.daily_visits += 1;
         }
 
         for (const order of snapshot.orders ?? []) {
@@ -880,23 +1136,77 @@ export function createPostgresStore(pool) {
           if (!orderNumber || !areaId || !shopId) continue;
 
           const existing = await client.query(
-            'SELECT id FROM orders WHERE order_number = $1 LIMIT 1',
+            'SELECT id, updated_at, created_by_user_id FROM orders WHERE order_number = $1 LIMIT 1 FOR UPDATE',
             [orderNumber]
           );
-          if (existing.rowCount > 0) continue;
+          const incomingUpdatedAt = order.updated_at || order.created_at || nowIso;
+          const incomingMs = parseIsoMs(incomingUpdatedAt) ?? Date.now();
+          const incomingIso = new Date(incomingMs).toISOString();
+          const createdById = await resolveUserIdByEmail(client, order.created_by_email, actorUserId);
+          const updatedById = await resolveUserIdByEmail(client, order.updated_by_email, actorUserId);
+
+          if (existing.rowCount > 0) {
+            const existingMs = parseIsoMs(existing.rows[0].updated_at);
+            // Stale overwrite protection: only update when incoming updated_at is strictly newer.
+            if (existingMs !== null && incomingMs <= existingMs) {
+              continue;
+            }
+            const existingId = Number(existing.rows[0].id);
+            await client.query(
+              `UPDATE orders
+               SET total_amount = $1,
+                   remarks = $2,
+                   updated_by_user_id = $3,
+                   updated_at = $4::timestamptz
+               WHERE id = $5`,
+              [toNumberOrNull(order.total_amount), order.remarks ?? null, updatedById, incomingIso, existingId]
+            );
+            await client.query('DELETE FROM order_items WHERE order_id = $1', [existingId]);
+            for (const item of order.items ?? []) {
+              const productId = productIdByCode.get(String(item.product_code ?? '').trim().toLowerCase());
+              if (!productId) continue;
+              await client.query(
+                `INSERT INTO order_items (order_id, product_id, product_name, product_code, unit, quantity, free_quantity, unit_price, line_total)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (order_id, product_id) DO UPDATE
+                   SET product_name = EXCLUDED.product_name,
+                       product_code = EXCLUDED.product_code,
+                       unit = EXCLUDED.unit,
+                       quantity = EXCLUDED.quantity,
+                       free_quantity = EXCLUDED.free_quantity,
+                       unit_price = EXCLUDED.unit_price,
+                       line_total = EXCLUDED.line_total`,
+                [
+                  existingId,
+                  productId,
+                  item.product_name,
+                  item.product_code,
+                  item.unit,
+                  Number(item.quantity ?? 0),
+                  Number(item.free_quantity ?? 0),
+                  toNumberOrNull(item.unit_price),
+                  toNumberOrNull(item.line_total),
+                ]
+              );
+            }
+            counts.ordersUpdated += 1;
+            continue;
+          }
 
           const oRes = await client.query(
-            `INSERT INTO orders (order_number, created_at, order_date, area_id, shop_id, total_amount, remarks, created_by_user_id, updated_by_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id`,
+            `INSERT INTO orders (order_number, created_at, order_date, area_id, shop_id, total_amount, remarks, created_by_user_id, updated_by_user_id, updated_at)
+             VALUES ($1, $2::timestamptz, $3::date, $4, $5, $6, $7, $8, $9, $10::timestamptz) RETURNING id`,
             [
               orderNumber,
-              order.created_at || new Date().toISOString(),
+              toIsoOrNull(order.created_at) ?? nowIso,
               order.order_date,
               areaId,
               shopId,
               toNumberOrNull(order.total_amount),
               order.remarks ?? null,
-              actorUserId,
+              createdById,
+              updatedById,
+              incomingIso,
             ]
           );
           const orderId = Number(oRes.rows[0].id);
@@ -927,19 +1237,43 @@ export function createPostgresStore(pool) {
       return counts;
     },
 
-    async pullSnapshot() {
-      const [areas, shops, products, orderSummaries] = await Promise.all([
+    async pullSnapshot({ ordersLimit = 200, ordersOffset = 0 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(ordersLimit) || 200, 1), 500);
+      const safeOffset = Math.max(Math.floor(Number(ordersOffset) || 0), 0);
+      const [areas, shops, products, daily_visits, users, orderSummaries, ordersTotal] = await Promise.all([
         this.listAreas(),
         this.listShops(),
         this.listProducts({ includeArchived: true }),
-        this.listOrders({ limit: 500 }),
+        this.listDailyVisits(),
+        this.listUsers(),
+        this.listOrders({ limit: safeLimit, offset: safeOffset }),
+        this.countOrders(),
       ]);
       const orders = [];
       for (const summary of orderSummaries) {
         const details = await this.getOrder(summary.id);
         if (details) orders.push(details);
       }
-      return { areas, shops, products, orders };
+      return {
+        areas,
+        shops,
+        products,
+        daily_visits,
+        users: users.map((u) => ({
+          id: u.id,
+          username: u.username,
+          full_name: u.fullName,
+          email: u.email,
+          role: u.role,
+          approval_status: u.approvalStatus,
+          created_at: u.createdAt,
+        })),
+        orders,
+        ordersTotal,
+        ordersLimit: safeLimit,
+        ordersOffset: safeOffset,
+        hasMoreOrders: safeOffset + orders.length < ordersTotal,
+      };
     },
   };
 }
